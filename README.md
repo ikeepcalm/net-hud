@@ -21,6 +21,15 @@ Run `build.cmd`, then `NetHud.exe`. The build uses the C# compiler that ships wi
 
 Windows 11 puts new tray icons behind the `^` arrow. Drag the symbol onto the taskbar to keep it in sight.
 
+## Switching
+
+The button in the HUD, `Ctrl+F10`, or the tray menu switches everything at once:
+
+- **Switch to 4G** disconnects the Wi-Fi, so Windows moves to the cable. It refuses if 4G is down.
+- **Back to Wi-Fi** reconnects it, switching the Wi-Fi radio on first if needed.
+
+It needs no admin rights. Your public address changes, so programs have to reconnect, and a game may drop you.
+
 ## Your network
 
 The 4G router is recognised by its address, `192.168.10.1` (the default on Cudy routers). For another router, change `CudyGateway` in `src/Program.cs`. Any other connected Wi-Fi counts as the main connection.
@@ -28,12 +37,12 @@ The 4G router is recognised by its address, `192.168.10.1` (the default on Cudy 
 ## Data use
 
 - Each connection: one ping per second to `1.1.1.1` and one to its own router.
-- The connection in use: a 1 KB web request to `1.1.1.1` every 20 to 60 seconds.
+- Each connection: a 1 KB web request to `1.1.1.1`, every 20 seconds on Wi-Fi and every 60 on 4G.
 - Main Wi-Fi: an 8 MB speed test from Cloudflare every 15 minutes, skipped while a fullscreen app is running.
 - 4G: a 3 MB speed test, only when you ask for it.
 
 ## Limits
 
-- It never switches connections by itself.
-- The connection not in use is judged by ping only.
+- It never switches by itself.
+- After switching to 4G the Wi-Fi is off, so the HUD cannot tell when it has recovered.
 - Games in exclusive fullscreen can cover it. Borderless mode works better.

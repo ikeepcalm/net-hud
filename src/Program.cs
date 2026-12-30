@@ -40,7 +40,7 @@ class Link
     int webFails;
 
     public volatile int Index;
-    public volatile bool Testing, SpeedRequested, InUse;
+    public volatile bool Testing, SpeedRequested;
     public volatile string Speed = "";
 
     public Link(string fallback, int speedBytes, int webCheckSeconds, bool autoSpeed)
@@ -219,13 +219,11 @@ static class Net
         while (true)
         {
             var src = link.Source;
-            // Windows can swallow web data on a connection it is not using, which would look like a fault of the link.
-            if (src != null && !link.InUse) link.WebResult(true);
-            if (src == null || !link.InUse || link.Testing) { Thread.Sleep(1000); continue; }
+            if (src == null || link.Testing) { Thread.Sleep(1000); continue; }
             bool ok = false;
             try
             {
-                using (var tcp = Connect(src, Target, 80))
+                using (var tcp = Connect(src, link.Index, Target, 80))
                 {
                     var s = tcp.GetStream();
                     Send(s, "/", "1.1.1.1");
@@ -233,7 +231,7 @@ static class Net
                 }
             }
             catch (Exception e) { Debug.WriteLine(e); }
-            if (Equals(src, link.Source) && link.InUse && !link.Testing) link.WebResult(ok);
+            if (Equals(src, link.Source) && !link.Testing) link.WebResult(ok);
             Thread.Sleep((ok ? link.WebCheckSeconds : 5) * 1000);
         }
     }
@@ -248,7 +246,7 @@ static class Net
             if (link.Source == null || !(link.SpeedRequested || auto)) continue;
             link.Testing = true;
             link.Speed = "testing...";
-            try { link.Speed = Download(link.Source, link.SpeedBytes).ToString("0.#", CultureInfo.InvariantCulture) + " Mbps at " + DateTime.Now.ToString("HH:mm"); }
+            try { link.Speed = Download(link.Source, link.Index, link.SpeedBytes).ToString("0.#", CultureInfo.InvariantCulture) + " Mbps at " + DateTime.Now.ToString("HH:mm"); }
             catch (Exception e) { Debug.WriteLine(e); link.Speed = "speed test failed"; }
             link.SpeedRequested = false;
             link.Testing = false;
@@ -256,10 +254,10 @@ static class Net
         }
     }
 
-    static double Download(IPAddress src, int bytes)
+    static double Download(IPAddress src, int adapter, int bytes)
     {
         var addr = Dns.GetHostAddresses(SpeedHost).First(a => a.AddressFamily == AddressFamily.InterNetwork);
-        using (var tcp = Connect(src, addr, 443))
+        using (var tcp = Connect(src, adapter, addr, 443))
         using (var ssl = new SslStream(tcp.GetStream()))
         {
             ssl.AuthenticateAsClient(SpeedHost, null, SslProtocols.Tls12, true);
@@ -275,11 +273,13 @@ static class Net
         }
     }
 
-    static TcpClient Connect(IPAddress src, IPAddress dst, int port)
+    static TcpClient Connect(IPAddress src, int adapter, IPAddress dst, int port)
     {
         var tcp = new TcpClient(new IPEndPoint(src, 0)) { ReceiveTimeout = 5000, SendTimeout = 5000 };
         try
         {
+            // IP_UNICAST_IF. With only the source address set, no data arrives on a link that Windows is not using.
+            tcp.Client.SetSocketOption(SocketOptionLevel.IP, (SocketOptionName)31, IPAddress.HostToNetworkOrder(adapter));
             if (!tcp.ConnectAsync(dst, port).Wait(5000)) throw new TimeoutException();
             return tcp;
         }
@@ -301,6 +301,7 @@ static class Native
     [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder s, int max);
+    [DllImport("user32.dll")] public static extern bool RegisterHotKey(IntPtr h, int id, uint modifiers, uint key);
     [DllImport("shell32.dll")] static extern int SHQueryUserNotificationState(out int state);
 
     public static void NeverTakeFocus(IntPtr h) { SetWindowLong(h, -20, GetWindowLong(h, -20) | 0x08000000 | 0x80); } // NOACTIVATE | TOOLWINDOW
@@ -323,6 +324,97 @@ static class Native
         SetWindowPos(h, new IntPtr(-2), 0, 0, 0, 0, keep); // leave the topmost band first, then go behind every window
         SetWindowPos(h, new IntPtr(1), 0, 0, 0, 0, keep);
     }
+}
+
+// Turns the main Wi-Fi off and on. Needs no admin rights, unlike changing Windows' connection priorities.
+static class Wifi
+{
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct Request { public int Mode; public string Profile; public IntPtr Ssid, Bssids; public int BssType; public uint Flags; }
+
+    [DllImport("wlanapi.dll")] static extern int WlanOpenHandle(uint version, IntPtr reserved, out uint negotiated, out IntPtr h);
+    [DllImport("wlanapi.dll")] static extern int WlanCloseHandle(IntPtr h, IntPtr reserved);
+    [DllImport("wlanapi.dll")] static extern void WlanFreeMemory(IntPtr p);
+    [DllImport("wlanapi.dll")] static extern int WlanEnumInterfaces(IntPtr h, IntPtr reserved, out IntPtr list);
+    [DllImport("wlanapi.dll")] static extern int WlanGetProfileList(IntPtr h, ref Guid nic, IntPtr reserved, out IntPtr list);
+    [DllImport("wlanapi.dll")] static extern int WlanConnect(IntPtr h, ref Guid nic, ref Request request, IntPtr reserved);
+    [DllImport("wlanapi.dll")] static extern int WlanQueryInterface(IntPtr h, ref Guid nic, int what, IntPtr reserved, out int size, out IntPtr data, IntPtr type);
+    [DllImport("wlanapi.dll")] static extern int WlanSetInterface(IntPtr h, ref Guid nic, int what, int size, int[] data, IntPtr reserved);
+    [DllImport("wlanapi.dll")] static extern int WlanDisconnect(IntPtr h, ref Guid nic, IntPtr reserved);
+
+    public static void Disconnect() { WithAdapter((h, nic) => Check(WlanDisconnect(h, ref nic, IntPtr.Zero))); }
+
+    // Joins the wanted saved network, or else the most preferred one that is not the 4G router's own Wi-Fi.
+    public static void Connect(string wanted, string avoid)
+    {
+        WithAdapter((h, nic) =>
+        {
+            bool wasOff = RadioOn(h, nic);
+            var saved = Profiles(h, nic);
+            string name = saved.Contains(wanted) ? wanted : saved.FirstOrDefault(s => s != avoid);
+            if (name == null) throw new InvalidOperationException("no saved Wi-Fi network");
+            var request = new Request { Profile = name, BssType = 1 }; // mode 0 = by profile, type 1 = infrastructure
+            int code = WlanConnect(h, ref nic, ref request, IntPtr.Zero);
+            // A radio that was just switched on needs a few seconds before it accepts this.
+            for (int i = 0; wasOff && code != 0 && i < 16; i++)
+            {
+                Thread.Sleep(500);
+                code = WlanConnect(h, ref nic, ref request, IntPtr.Zero);
+            }
+            Check(code);
+        });
+    }
+
+    // The taskbar's Wi-Fi button switches the radio off, not just the connection. Returns whether it was off.
+    static bool RadioOn(IntPtr h, Guid nic)
+    {
+        const int RadioState = 4, On = 1, Off = 2;
+        int size;
+        IntPtr data;
+        Check(WlanQueryInterface(h, ref nic, RadioState, IntPtr.Zero, out size, out data, IntPtr.Zero));
+        bool wasOff = false;
+        try
+        {
+            // Count, then per radio: index, software switch, hardware switch.
+            for (int i = 0; i < Marshal.ReadInt32(data); i++)
+            {
+                if (Marshal.ReadInt32(data, 8 + i * 12) != Off) continue;
+                wasOff = true;
+                Check(WlanSetInterface(h, ref nic, RadioState, 12, new[] { Marshal.ReadInt32(data, 4 + i * 12), On, Marshal.ReadInt32(data, 12 + i * 12) }, IntPtr.Zero));
+            }
+        }
+        finally { WlanFreeMemory(data); }
+        return wasOff;
+    }
+
+    static List<string> Profiles(IntPtr h, Guid nic)
+    {
+        IntPtr list;
+        Check(WlanGetProfileList(h, ref nic, IntPtr.Zero, out list));
+        // Header: count, index. Each entry: 256 UTF-16 characters and a flags word.
+        try { return Enumerable.Range(0, Marshal.ReadInt32(list)).Select(i => Marshal.PtrToStringUni(list + 8 + i * 516)).ToList(); }
+        finally { WlanFreeMemory(list); }
+    }
+
+    static void WithAdapter(Action<IntPtr, Guid> work)
+    {
+        uint version;
+        IntPtr h, list;
+        Check(WlanOpenHandle(2, IntPtr.Zero, out version, out h));
+        try
+        {
+            Check(WlanEnumInterfaces(h, IntPtr.Zero, out list));
+            var id = new byte[16];
+            int count = Marshal.ReadInt32(list);
+            if (count > 0) Marshal.Copy(list + 8, id, 0, 16);
+            WlanFreeMemory(list);
+            if (count == 0) throw new InvalidOperationException("no Wi-Fi adapter");
+            work(h, new Guid(id));
+        }
+        finally { WlanCloseHandle(h, IntPtr.Zero); }
+    }
+
+    static void Check(int code) { if (code != 0) throw new System.ComponentModel.Win32Exception(code); }
 }
 
 // Ping history: one bar per second, a full red bar is a lost packet.
@@ -349,7 +441,7 @@ class Bars : FrameworkElement
 static class Theme
 {
     public static readonly Brush Green = Make(255, 110, 214, 140), Amber = Make(255, 245, 190, 80), Red = Make(255, 255, 105, 105),
-        Grey = Make(255, 165, 170, 182), Text = Make(255, 240, 242, 246), Back = Make(250, 18, 20, 27), Edge = Make(60, 255, 255, 255), Used = Make(26, 255, 255, 255);
+        Grey = Make(255, 165, 170, 182), Text = Make(255, 240, 242, 246), Back = Make(250, 18, 20, 27), Edge = Make(60, 255, 255, 255), Used = Make(26, 255, 255, 255), Alarm = Make(255, 176, 48, 56);
 
     static Brush Make(byte a, byte r, byte g, byte b)
     {
@@ -412,7 +504,7 @@ class Row : Border
         var net = link.Net;
         int typical = Health.Percentile(net, 0.5);
         name.Text = link.Name;
-        used.Text = active ? "IN USE" : s == State.Off ? "" : "standby, ping only";
+        used.Text = active ? "IN USE" : s == State.Off ? "" : "standby";
         Background = active ? Theme.Used : Brushes.Transparent;
         status.Text = Theme.Word(s);
         status.Foreground = Theme.For(s);
@@ -430,11 +522,12 @@ class Tray : IDisposable
     readonly Forms.NotifyIcon icon = new Forms.NotifyIcon();
     string shown;
 
-    public Tray(Action toggle, Action exit)
+    public Tray(Action toggle, Action switchLink, Action exit)
     {
         icon.MouseClick += (s, e) => { if (e.Button == Forms.MouseButtons.Left) toggle(); };
         icon.ContextMenuStrip = new Forms.ContextMenuStrip();
         icon.ContextMenuStrip.Items.Add("Show / hide", null, delegate { toggle(); });
+        icon.ContextMenuStrip.Items.Add("Switch connection", null, delegate { switchLink(); });
         icon.ContextMenuStrip.Items.Add("Exit", null, delegate { exit(); });
     }
 
@@ -487,10 +580,13 @@ class Hud : Window
     readonly Link main = new Link("Main Wi-Fi", 8000000, 20, true);
     readonly Link lte = new Link("4G (Cudy)", 3000000, 60, false); // small and only on request: mobile data costs
     readonly TextBlock advice = Theme.Label(13, Theme.Text, true);
-    readonly Border card;
+    readonly Border card, pill = new Border { CornerRadius = new CornerRadius(7), Padding = new Thickness(0, 5, 0, 6), Margin = new Thickness(0, 8, 0, 0), Cursor = Cursors.Hand };
+    readonly TextBlock pillText = Theme.Label(12, Theme.Text, true);
     readonly Row mainRow, lteRow;
     readonly Tray tray;
-    bool desktopOnly, exiting;
+    bool desktopOnly, exiting, hotkey;
+    string notice;
+    DateTime noticeUntil;
     IntPtr handle;
 
     public Hud()
@@ -513,25 +609,28 @@ class Hud : Window
         close.Cursor = Cursors.Hand;
         close.Padding = new Thickness(8, 0, 2, 0);
         close.Background = Brushes.Transparent; // makes the whole area clickable, not just the glyph
-        close.MouseLeftButtonDown += (s, e) => { e.Handled = true; }; // no window drag from here
-        close.MouseLeftButtonUp += delegate { Hide(); };
+        OnClick(close, Hide);
         DockPanel.SetDock(close, Dock.Right);
         var top = new DockPanel { Margin = new Thickness(9, 0, 7, 0) };
         top.Children.Add(close);
         top.Children.Add(advice);
         var stack = new StackPanel();
         stack.Children.Add(top);
+        pill.Child = pillText;
+        pillText.HorizontalAlignment = HorizontalAlignment.Center;
+        OnClick(pill, SwitchLink);
+        stack.Children.Add(pill);
         stack.Children.Add(mainRow = new Row(main));
         stack.Children.Add(lteRow = new Row(lte));
         Content = card = new Border { CornerRadius = new CornerRadius(12), Background = Theme.Back, BorderThickness = new Thickness(1.5), Padding = new Thickness(7, 9, 7, 7), Child = stack };
 
         LoadConfig();
         BuildMenu();
-        tray = new Tray(() => { if (IsVisible) Hide(); else Show(); }, Exit);
+        tray = new Tray(() => { if (IsVisible) Hide(); else Show(); }, SwitchLink, Exit);
         Closing += (s, e) => { if (!exiting) { e.Cancel = true; Hide(); } };
         Closed += delegate { tray.Dispose(); };
         MouseLeftButtonDown += delegate { DragMove(); SaveConfig(); };
-        SourceInitialized += delegate { handle = new WindowInteropHelper(this).Handle; Native.NeverTakeFocus(handle); };
+        SourceInitialized += delegate { handle = new WindowInteropHelper(this).Handle; Native.NeverTakeFocus(handle); AddHotkey(); };
 
         Start(() => Net.FindAdapters(main, lte));
         foreach (var l in new[] { main, lte })
@@ -557,17 +656,56 @@ class Hud : Window
         t.Start();
     }
 
+    // Ctrl+F10, for games that keep the mouse to themselves.
+    void AddHotkey()
+    {
+        hotkey = Native.RegisterHotKey(handle, 1, 0x4002, 0x79); // NOREPEAT | CONTROL, F10
+        HwndSource.FromHwnd(handle).AddHook((IntPtr h, int msg, IntPtr w, IntPtr l, ref bool handled) =>
+        {
+            if (msg == 0x312) { handled = true; SwitchLink(); } // WM_HOTKEY
+            return IntPtr.Zero;
+        });
+    }
+
+    static void OnClick(UIElement e, Action work)
+    {
+        e.MouseLeftButtonDown += (s, a) => { a.Handled = true; }; // no window drag from here
+        e.MouseLeftButtonUp += delegate { work(); };
+    }
+
+    void Notice(string text, int seconds)
+    {
+        notice = text;
+        noticeUntil = DateTime.Now.AddSeconds(seconds);
+        Refresh();
+    }
+
+    void SwitchLink()
+    {
+        bool to4G = main.Source != null;
+        if (to4G && (lte.Source == null || lte.State == State.Down)) { Notice("4G is not ready, staying on Wi-Fi", 5); return; }
+        Notice(to4G ? "Switching to 4G..." : "Going back to " + main.Name + "...", to4G ? 3 : 8);
+        string wanted = main.Name, avoid = lte.Name;
+        ThreadPool.QueueUserWorkItem(delegate
+        {
+            try { if (to4G) Wifi.Disconnect(); else Wifi.Connect(wanted, avoid); }
+            catch (Exception e) { Dispatcher.BeginInvoke((Action)(() => Notice("Could not switch: " + e.Message, 10))); }
+        });
+    }
+
     void Refresh()
     {
         int active = Net.ActiveIndex();
         bool usingMain = main.Source != null && active == main.Index, using4G = lte.Source != null && active == lte.Index;
-        main.InUse = usingMain;
-        lte.InUse = using4G;
         mainRow.Refresh(usingMain);
         lteRow.Refresh(using4G);
         advice.Text = Health.Advice(main.Name, main.State, Health.RouterAtFault(main.Router), lte.State, usingMain, using4G);
+        if (DateTime.Now < noticeUntil) advice.Text = notice;
+        pill.Visibility = main.Source == null || (usingMain && lte.Source != null) ? Visibility.Visible : Visibility.Collapsed;
+        pillText.Text = (main.Source == null ? "Back to " + main.Name : "Switch to 4G") + (hotkey ? "  (Ctrl+F10)" : "");
         var used = usingMain ? main.State : using4G ? lte.State : State.Checking;
         bool trouble = used == State.Down || used == State.NoData || used == State.Unstable;
+        pill.Background = trouble && usingMain && lte.State == State.Good ? Theme.Alarm : Theme.Used;
         advice.Foreground = trouble ? Theme.For(used) : Theme.Text;
         card.BorderBrush = trouble ? Theme.For(used) : Theme.Edge;
         tray.Update(usingMain ? "wifi" : using4G ? "4G" : "?", ((SolidColorBrush)Theme.For(used)).Color, advice.Text);

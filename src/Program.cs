@@ -15,6 +15,7 @@ using System.Text;
 using System.Threading;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
@@ -24,10 +25,27 @@ using Forms = System.Windows.Forms;
 
 enum State { Off, Checking, Good, Unstable, NoData, Down }
 
+class Game
+{
+    public string Name, Host, Tip;
+    public int Port;      // 0 = ping; otherwise the time to open a connection, for servers that ignore pings
+    public int Fine;      // up to this many ms is normal for this game
+    public bool Estimate; // measured to a nearby machine, not to the game's own server
+    public volatile IPAddress Address;
+
+    public static readonly Game[] All =
+    {
+        new Game { Name = "LoL", Host = "155.133.226.68", Fine = 80, Estimate = true, Tip = "League of Legends EUW. Riot's servers ignore pings, so this is an estimate: Valve's server in Frankfurt, which has the same ping. It cannot show whether League itself is down." },
+        new Game { Name = "D2", Host = "172.97.56.200", Port = 7500, Fine = 230, Tip = "Destiny 2: Bungie's server in the US, so 170-200 ms is normal." },
+        new Game { Name = "Hunt", Host = "ded22-lv-lw-eu.huntshowdown.com", Fine = 80, Tip = "Hunt: Showdown, one of the EU servers." },
+        new Game { Name = "CS2", Host = "146.66.155.66", Fine = 80, Tip = "Counter-Strike 2: Valve's relay in Vienna." },
+    };
+}
+
 // One way to the internet: the main Wi-Fi or the Cudy.
 class Link
 {
-    public const int Lost = -1, History = 60;
+    public const int Lost = -1, Keep = 300; // five minutes of pings
 
     public readonly string Fallback;
     public readonly int SpeedBytes, WebCheckSeconds;
@@ -35,6 +53,7 @@ class Link
 
     readonly object gate = new object();
     readonly List<int> net = new List<int>(), router = new List<int>();
+    readonly Dictionary<Game, List<int>> games = Game.All.ToDictionary(g => g, g => new List<int>());
     volatile IPAddress source, gateway;
     volatile string name;
     int webFails;
@@ -56,18 +75,22 @@ class Link
     {
         Index = index;
         if (Equals(src, source) && Equals(gw, gateway)) return;
-        lock (gate) { net.Clear(); router.Clear(); webFails = 0; }
+        lock (gate) { net.Clear(); router.Clear(); webFails = 0; foreach (var g in games.Values) g.Clear(); }
         source = src; gateway = gw;
     }
 
     public void Add(bool toRouter, int ms)
     {
-        lock (gate)
-        {
-            var list = toRouter ? router : net;
-            list.Add(ms);
-            if (list.Count > History) list.RemoveAt(0);
-        }
+        lock (gate) Append(toRouter ? router : net, ms, Keep);
+    }
+
+    public void Add(Game game, int ms) { lock (gate) Append(games[game], ms, 12); }
+    public int[] Of(Game game) { lock (gate) return games[game].ToArray(); }
+
+    static void Append(List<int> list, int ms, int keep)
+    {
+        list.Add(ms);
+        if (list.Count > keep) list.RemoveAt(0);
     }
 
     public void WebResult(bool ok) { lock (gate) webFails = ok ? 0 : webFails + 1; }
@@ -107,6 +130,48 @@ static class Health
         return Shaky(net) ? State.Unstable : State.Good;
     }
 
+    // Share of pings that were lost or far above the usual: the stutter that ruins a fight, whatever the average is.
+    public static int Hiccups(int[] s)
+    {
+        var ok = s.Where(x => x != Link.Lost).OrderBy(x => x).ToArray();
+        if (ok.Length == 0) return s.Length == 0 ? 0 : 100;
+        int usual = ok[ok.Length / 2];
+        return (int)Math.Round(100.0 * s.Count(x => x == Link.Lost || x > usual + 40) / s.Length);
+    }
+
+    public const int SteadyPercent = 5;
+
+    static bool Usable(State s) { return s == State.Good || s == State.Unstable; }
+
+    // Which link to start a match on. Steady beats fast. risk = share of choppy minutes at this hour so far, null = unknown.
+    public static string ForGames(string main, State m, int mainHiccups, double? risk, State g4, int g4Hiccups, out bool use4G)
+    {
+        use4G = false;
+        if (m == State.Checking || g4 == State.Checking) return "measuring...";
+        bool mainSteady = m == State.Good && mainHiccups <= SteadyPercent, g4Steady = g4 == State.Good && g4Hiccups <= SteadyPercent;
+        if (!Usable(m) && !Usable(g4)) return "neither connection works";
+        if (!Usable(m))
+        {
+            use4G = true;
+            return m == State.Off && risk < 0.1 ? "4G, though " + main + " is usually steady now" : "4G" + (g4Steady ? ", steady" : ", but it hiccups " + g4Hiccups + "% of the time");
+        }
+        if (!Usable(g4)) return main + (mainSteady ? ", steady" : ", but expect hiccups; 4G is not ready");
+        if (mainSteady)
+        {
+            use4G = risk >= 0.25 && g4Steady;
+            return use4G ? "4G. " + main + " is steady now, but often chokes at this hour (" + Math.Round(risk.Value * 100) + "%)" : main + ", steady with lower ping";
+        }
+        use4G = g4Steady || g4Hiccups * 2 < mainHiccups;
+        return use4G ? "4G. " + main + " hiccups " + mainHiccups + "% of the time" : "neither is steady (" + main + " " + mainHiccups + "%, 4G " + g4Hiccups + "%)";
+    }
+
+    public static State OfGame(int[] s, int fine)
+    {
+        if (s.Length == 0) return State.Checking;
+        if (s.Skip(Math.Max(0, s.Length - 3)).All(x => x == Link.Lost)) return s.Length < 2 ? State.Checking : State.Down;
+        return Percentile(s, 0.5) > fine || s.Count(x => x == Link.Lost) >= 2 || Hiccups(s) > 20 ? State.Unstable : State.Good;
+    }
+
     // Trouble already on the way to the router means the radio link; otherwise it is the line behind it.
     public static bool RouterAtFault(int[] router) { return Dead(router) || Shaky(router); }
 
@@ -122,6 +187,57 @@ static class Health
         if (using4G && g4 != State.Good && g4 != State.Checking) return "4G has problems, " + main + ": " + why;
         if (usingMain) return m == State.Checking ? "Checking..." : main + " is fine";
         return using4G ? "Using 4G" : "Using another connection (VPN?)";
+    }
+}
+
+// Remembers how often the main Wi-Fi was choppy, per hour, separately for weekends (from Friday 17:00).
+class Habits
+{
+    const int EnoughMinutes = 60, MaxMinutes = 1200;
+    readonly string path;
+    readonly Dictionary<string, int[]> slots = new Dictionary<string, int[]>(); // minutes seen, choppy minutes
+
+    public Habits(string path)
+    {
+        this.path = path;
+        if (path == null || !File.Exists(path)) return;
+        foreach (var line in File.ReadAllLines(path))
+        {
+            var p = line.Split('\t');
+            int seen, bad;
+            if (p.Length == 4 && int.TryParse(p[2], out seen) && int.TryParse(p[3], out bad)) slots[p[0] + "\t" + p[1]] = new[] { seen, bad };
+        }
+    }
+
+    static string Slot(string network, DateTime t)
+    {
+        bool weekend = t.DayOfWeek == DayOfWeek.Saturday || t.DayOfWeek == DayOfWeek.Sunday || (t.DayOfWeek == DayOfWeek.Friday && t.Hour >= 17);
+        return network + "\t" + (weekend ? "weekend" : "weekday") + t.Hour.ToString("00");
+    }
+
+    public void Add(string network, DateTime t, bool choppy)
+    {
+        int[] s;
+        if (!slots.TryGetValue(Slot(network, t), out s)) slots[Slot(network, t)] = s = new int[2];
+        if (s[0] >= MaxMinutes) { s[0] /= 2; s[1] /= 2; } // so that old weeks fade out
+        s[0]++;
+        if (choppy) s[1]++;
+        if (path == null) return;
+        try { File.WriteAllLines(path, slots.Select(x => x.Key + "\t" + x.Value[0] + "\t" + x.Value[1])); }
+        catch (IOException e) { Debug.WriteLine(e); } // saved again in a minute
+    }
+
+    // Looks at this hour and the one a match started now would end in.
+    public double? Risk(string network, DateTime t)
+    {
+        int seen = 0, bad = 0;
+        foreach (var key in new[] { Slot(network, t), Slot(network, t.AddMinutes(40)) }.Distinct())
+        {
+            int[] s;
+            if (!slots.TryGetValue(key, out s)) continue;
+            seen += s[0]; bad += s[1];
+        }
+        return seen < EnoughMinutes ? (double?)null : (double)bad / seen;
     }
 }
 
@@ -144,11 +260,45 @@ static class Net
     }
 
     // .NET's Ping cannot choose the adapter, hence the raw call with a source address.
+    static int Ping(IntPtr h, IPAddress src, IPAddress dst)
+    {
+        var data = new byte[32];
+        var reply = new byte[256];
+        uint n = IcmpSendEcho2Ex(h, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, Raw(src), Raw(dst), data, (ushort)data.Length, IntPtr.Zero, reply, (uint)reply.Length, 1000);
+        bool ok = n > 0 && BitConverter.ToUInt32(reply, 4) == 0; // ICMP_ECHO_REPLY: address, status, round trip
+        return ok ? BitConverter.ToInt32(reply, 8) : Link.Lost;
+    }
+
+    public static void GameLoop(Link link)
+    {
+        IntPtr h = IcmpCreateFile();
+        for (int round = 0; ; round++)
+        {
+            foreach (var game in Game.All)
+            {
+                var src = link.Source;
+                if (src == null || link.Testing || (game.Port != 0 && round % 6 != 0)) continue; // open connections only every 30 s
+                int ms = Link.Lost;
+                try
+                {
+                    if (game.Address == null) game.Address = Dns.GetHostAddresses(game.Host).First(a => a.AddressFamily == AddressFamily.InterNetwork);
+                    if (game.Port == 0) ms = Ping(h, src, game.Address);
+                    else
+                    {
+                        var clock = Stopwatch.StartNew();
+                        using (Connect(src, link.Index, game.Address, game.Port)) ms = (int)clock.ElapsedMilliseconds;
+                    }
+                }
+                catch (Exception e) { Debug.WriteLine(e); }
+                if (Equals(src, link.Source) && !link.Testing) link.Add(game, ms);
+            }
+            Thread.Sleep(5000);
+        }
+    }
+
     public static void PingLoop(Link link, bool toRouter)
     {
         IntPtr h = IcmpCreateFile();
-        var data = new byte[32];
-        var reply = new byte[256];
         while (true)
         {
             var clock = Stopwatch.StartNew();
@@ -156,10 +306,9 @@ static class Net
             var dst = toRouter ? link.Gateway : Target;
             if (src != null && dst != null && !link.Testing)
             {
-                uint n = IcmpSendEcho2Ex(h, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, Raw(src), Raw(dst), data, (ushort)data.Length, IntPtr.Zero, reply, (uint)reply.Length, 1000);
-                bool ok = n > 0 && BitConverter.ToUInt32(reply, 4) == 0; // ICMP_ECHO_REPLY: address, status, round trip
+                int ms = Ping(h, src, dst);
                 // A speed test that began meanwhile, or a new address, makes this sample meaningless.
-                if (!link.Testing && Equals(src, link.Source)) link.Add(toRouter, ok ? BitConverter.ToInt32(reply, 8) : Link.Lost);
+                if (!link.Testing && Equals(src, link.Source)) link.Add(toRouter, ms);
             }
             Thread.Sleep((int)Math.Max(50, 1000 - clock.ElapsedMilliseconds));
         }
@@ -421,13 +570,14 @@ static class Wifi
 class Bars : FrameworkElement
 {
     const double MaxMs = 300;
+    const int Shown = 60;
     int[] samples = new int[0];
 
-    public void Show(int[] s) { samples = s; InvalidateVisual(); }
+    public void Show(int[] s) { samples = s.Skip(s.Length - Shown).ToArray(); InvalidateVisual(); }
 
     protected override void OnRender(DrawingContext dc)
     {
-        double step = ActualWidth / Link.History, x = ActualWidth - samples.Length * step;
+        double step = ActualWidth / Shown, x = ActualWidth - samples.Length * step;
         foreach (int ms in samples)
         {
             double h = ms == Link.Lost ? ActualHeight : Math.Max(2, Math.Min(1, ms / MaxMs) * ActualHeight);
@@ -472,6 +622,8 @@ class Row : Border
     readonly TextBlock name = Theme.Label(13, Theme.Text, true), used = Theme.Label(10, Theme.Text, true),
         status = Theme.Label(12, Theme.Grey, true), numbers = Theme.Label(12, Theme.Text, false), speed = Theme.Label(11, Theme.Grey, false);
     readonly Bars bars = new Bars { Height = 22, Margin = new Thickness(0, 5, 0, 0) };
+    readonly UniformGrid gameGrid = new UniformGrid { Columns = Game.All.Length, Margin = new Thickness(0, 6, 0, 0) };
+    readonly TextBlock[] gameStates = Game.All.Select(g => Theme.Label(12, Theme.Text, true)).ToArray();
 
     public Row(Link link)
     {
@@ -483,6 +635,16 @@ class Row : Border
         stack.Children.Add(Line(name, used));
         stack.Children.Add(Line(status, numbers));
         stack.Children.Add(bars);
+        for (int i = 0; i < Game.All.Length; i++)
+        {
+            var title = Theme.Label(10, Theme.Grey, true);
+            title.Text = Game.All[i].Name;
+            var cell = new StackPanel { ToolTip = Game.All[i].Tip, Background = Brushes.Transparent };
+            cell.Children.Add(title);
+            cell.Children.Add(gameStates[i]);
+            gameGrid.Children.Add(cell);
+        }
+        stack.Children.Add(gameGrid);
         speed.Margin = new Thickness(0, 4, 0, 0);
         stack.Children.Add(speed);
         Child = stack;
@@ -508,8 +670,18 @@ class Row : Border
         Background = active ? Theme.Used : Brushes.Transparent;
         status.Text = Theme.Word(s);
         status.Foreground = Theme.For(s);
-        numbers.Text = net.Length == 0 ? "" : (typical < 0 ? "no reply" : typical + " ms") + "   " + Health.LossPercent(net) + "% loss";
+        numbers.Text = net.Length == 0 ? "" : (typical < 0 ? "no reply" : typical + " ms") + "   " + Health.LossPercent(net) + "% loss   " + Health.Hiccups(net) + "% hiccups";
         bars.Show(net);
+        bars.Visibility = gameGrid.Visibility = s == State.Off ? Visibility.Collapsed : Visibility.Visible;
+        for (int i = 0; i < Game.All.Length; i++)
+        {
+            var game = Game.All[i];
+            var pings = link.Of(game);
+            var state = Health.OfGame(pings, game.Fine);
+            string symbol = state == State.Good ? "\u25CF " : state == State.Unstable ? "\u25B2 " : "\u2715 "; // a shape as well as a colour
+            gameStates[i].Text = state == State.Checking ? "..." : symbol + (state == State.Down ? (game.Estimate ? "?" : "down") : (game.Estimate ? "\u2248" : "") + Health.Percentile(pings, 0.5));
+            gameStates[i].Foreground = Theme.For(state);
+        }
         speed.Text = link.Speed.Length > 0 ? link.Speed : link.AutoSpeed ? "speed: not tested yet" : "speed: right-click to test";
     }
 }
@@ -579,7 +751,8 @@ class Hud : Window
 
     readonly Link main = new Link("Main Wi-Fi", 8000000, 20, true);
     readonly Link lte = new Link("4G (Cudy)", 3000000, 60, false); // small and only on request: mobile data costs
-    readonly TextBlock advice = Theme.Label(13, Theme.Text, true);
+    readonly TextBlock advice = Theme.Label(13, Theme.Text, true), forGames = Theme.Label(12, Theme.Text, false);
+    readonly Habits habits = new Habits(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "NetHud.history"));
     readonly Border card, pill = new Border { CornerRadius = new CornerRadius(7), Padding = new Thickness(0, 5, 0, 6), Margin = new Thickness(0, 8, 0, 0), Cursor = Cursors.Hand };
     readonly TextBlock pillText = Theme.Label(12, Theme.Text, true);
     readonly Row mainRow, lteRow;
@@ -599,7 +772,7 @@ class Hud : Window
         ShowActivated = false;
         ResizeMode = ResizeMode.NoResize;
         SizeToContent = SizeToContent.Height;
-        Width = 270;
+        Width = 290;
         FontFamily = new FontFamily("Segoe UI");
 
         advice.TextWrapping = TextWrapping.Wrap;
@@ -616,6 +789,9 @@ class Hud : Window
         top.Children.Add(advice);
         var stack = new StackPanel();
         stack.Children.Add(top);
+        forGames.TextWrapping = TextWrapping.Wrap;
+        forGames.Margin = new Thickness(9, 3, 9, 0);
+        stack.Children.Add(forGames);
         pill.Child = pillText;
         pillText.HorizontalAlignment = HorizontalAlignment.Center;
         OnClick(pill, SwitchLink);
@@ -639,10 +815,16 @@ class Hud : Window
             Start(() => Net.PingLoop(link, false));
             Start(() => Net.PingLoop(link, true));
             Start(() => Net.WebLoop(link));
+            Start(() => Net.GameLoop(link));
             Start(() => Net.SpeedLoop(link));
         }
 
         Every(1000, Refresh);
+        Every(60000, () =>
+        {
+            var minute = main.Net.Skip(main.Net.Length - 60).ToArray();
+            if (main.Source != null && minute.Length == 60) habits.Add(main.Name, DateTime.Now, Health.Hiccups(minute) > Health.SteadyPercent);
+        });
         Every(400, () => { if (IsVisible && !ContextMenu.IsOpen) Native.Place(handle, desktopOnly); });
         Refresh();
     }
@@ -705,7 +887,11 @@ class Hud : Window
         pillText.Text = (main.Source == null ? "Back to " + main.Name : "Switch to 4G") + (hotkey ? "  (Ctrl+F10)" : "");
         var used = usingMain ? main.State : using4G ? lte.State : State.Checking;
         bool trouble = used == State.Down || used == State.NoData || used == State.Unstable;
-        pill.Background = trouble && usingMain && lte.State == State.Good ? Theme.Alarm : Theme.Used;
+        bool play4G;
+        string pick = Health.ForGames(main.Name, main.State, Health.Hiccups(main.Net), habits.Risk(main.Name, DateTime.Now), lte.State, Health.Hiccups(lte.Net), out play4G);
+        forGames.Text = "For games: " + pick;
+        if (usingMain && play4G && main.State == State.Good && DateTime.Now >= noticeUntil) advice.Text = main.Name + " is fine for browsing";
+        pill.Background = usingMain && play4G && lte.State == State.Good ? Theme.Alarm : Theme.Used;
         advice.Foreground = trouble ? Theme.For(used) : Theme.Text;
         card.BorderBrush = trouble ? Theme.For(used) : Theme.Edge;
         tray.Update(usingMain ? "wifi" : using4G ? "4G" : "?", ((SolidColorBrush)Theme.For(used)).Color, advice.Text);
@@ -790,8 +976,32 @@ static class Program
         Func<int, int, int[]> rep = (v, n) => Enumerable.Repeat(v, n).ToArray();
         int L = Link.Lost;
         var spiky = rep(12, 24).Concat(rep(250, 6)).ToArray();
+        bool to4G;
+        Func<State, int, double?, State, int, string> pick = (m, mh, risk, g, gh) => Health.ForGames("Main", m, mh, risk, g, gh, out to4G).Split(',', '.', '(')[0].Trim() + (to4G ? " >4G" : "");
+        var habits = new Habits(null);
+        var friday = new DateTime(2026, 12, 25, 21, 0, 0);
+        for (int i = 0; i < 100; i++) habits.Add("Main", friday, i < 30);
         var checks = new[]
         {
+            pick(State.Good, 2, null, State.Good, 2) == "Main",
+            pick(State.Good, 12, null, State.Good, 2) == "4G >4G",
+            pick(State.Unstable, 3, null, State.Good, 2) == "4G >4G",
+            pick(State.Good, 2, 0.3, State.Good, 2) == "4G >4G",
+            pick(State.Good, 2, 0.3, State.Good, 9) == "Main",
+            pick(State.Good, 12, null, State.Good, 10) == "neither is steady",
+            pick(State.Unstable, 30, null, State.Down, 100) == "Main",
+            pick(State.Off, 0, null, State.Good, 0) == "4G >4G",
+            pick(State.Down, 100, null, State.NoData, 0) == "neither connection works",
+            pick(State.Checking, 0, null, State.Good, 0) == "measuring",
+            Health.Hiccups(spiky) == 20,
+            Health.Hiccups(rep(75, 30)) == 0,
+            habits.Risk("Main", friday) == 0.3,
+            habits.Risk("Main", friday.AddDays(1)) == 0.3,
+            habits.Risk("Main", friday.AddDays(-1)) == null,
+            habits.Risk("Other", friday) == null,
+            Health.OfGame(rep(180, 12), 230) == State.Good,
+            Health.OfGame(rep(180, 12), 80) == State.Unstable,
+            Health.OfGame(rep(40, 9).Concat(rep(L, 3)).ToArray(), 80) == State.Down,
             Health.Judge(rep(12, 30), 0) == State.Good,
             Health.Judge(rep(12, 5), 0) == State.Checking,
             Health.Judge(rep(12, 30).Concat(rep(L, 5)).ToArray(), 0) == State.Down,

@@ -7,6 +7,8 @@ For each connection it shows:
 - which one Windows is using right now
 - ping, packet loss and a one-minute graph (amber: over 100 ms, red: lost packet)
 - a verdict: Good, Unstable, No data, Down or Not connected
+- hiccups: the share of pings in the last five minutes that were lost or 40 ms above the usual
+- the ping to the servers of League of Legends (EUW), Destiny 2, Hunt: Showdown (EU) and Counter-Strike 2, marked ● fine, ▲ shaky or ✕ down
 - download speed
 
 When the connection in use has trouble, it says whether the Wi-Fi link or the internet line behind it is at fault.
@@ -20,6 +22,16 @@ Run `build.cmd`, then `NetHud.exe`. The build uses the C# compiler that ships wi
 - The ✕ hides it to the tray. The tray symbol shows the connection in use (Wi-Fi arcs or `4G`), coloured green, amber or red. Click it to bring the HUD back.
 
 Windows 11 puts new tray icons behind the `^` arrow. Drag the symbol onto the taskbar to keep it in sight.
+
+## Which connection for games
+
+The "For games" line picks the connection to start a match on. Steady beats fast: a constant 60 ms plays better than 35 ms with spikes in the middle of a fight.
+
+- Up to 5% hiccups counts as steady. If the Wi-Fi is steady it wins, because its ping is usually lower.
+- If the Wi-Fi hiccups more than that and 4G is clearly steadier, it recommends 4G.
+- It remembers how often the Wi-Fi was choppy at each hour, separately for weekdays and weekends (from Friday 17:00). Once it has seen an hour of data for the time of day, it can warn you even while the Wi-Fi looks fine. This stays on your PC, in `NetHud.history`.
+
+The game servers are listed at the top of `src/Program.cs`. League's servers ignore pings, so its value (≈) is an estimate to Frankfurt. Destiny 2's server is in the US, so 170-200 ms is normal there.
 
 ## Switching
 
@@ -38,6 +50,7 @@ The 4G router is recognised by its address, `192.168.10.1` (the default on Cudy 
 
 - Each connection: one ping per second to `1.1.1.1` and one to its own router.
 - Each connection: a 1 KB web request to `1.1.1.1`, every 20 seconds on Wi-Fi and every 60 on 4G.
+- Each connection: a ping to three game servers every 5 seconds, and a short connection to the Destiny 2 server every 30.
 - Main Wi-Fi: an 8 MB speed test from Cloudflare every 15 minutes, skipped while a fullscreen app is running.
 - 4G: a 3 MB speed test, only when you ask for it.
 

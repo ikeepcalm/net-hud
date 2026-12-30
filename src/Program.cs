@@ -1,0 +1,676 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Management;
+using System.Net;
+using System.Net.NetworkInformation;
+using System.Net.Security;
+using System.Net.Sockets;
+using System.Runtime.InteropServices;
+using System.Security.Authentication;
+using System.Text;
+using System.Threading;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Interop;
+using System.Windows.Media;
+using System.Windows.Threading;
+using D = System.Drawing;
+using Forms = System.Windows.Forms;
+
+enum State { Off, Checking, Good, Unstable, NoData, Down }
+
+// One way to the internet: the main Wi-Fi or the Cudy.
+class Link
+{
+    public const int Lost = -1, History = 60;
+
+    public readonly string Fallback;
+    public readonly int SpeedBytes, WebCheckSeconds;
+    public readonly bool AutoSpeed;
+
+    readonly object gate = new object();
+    readonly List<int> net = new List<int>(), router = new List<int>();
+    volatile IPAddress source, gateway;
+    volatile string name;
+    int webFails;
+
+    public volatile int Index;
+    public volatile bool Testing, SpeedRequested, InUse;
+    public volatile string Speed = "";
+
+    public Link(string fallback, int speedBytes, int webCheckSeconds, bool autoSpeed)
+    {
+        Fallback = fallback; SpeedBytes = speedBytes; WebCheckSeconds = webCheckSeconds; AutoSpeed = autoSpeed;
+    }
+
+    public IPAddress Source { get { return source; } }
+    public IPAddress Gateway { get { return gateway; } }
+    public string Name { get { return name ?? Fallback; } set { name = value; } }
+
+    public void SetAddress(IPAddress src, IPAddress gw, int index)
+    {
+        Index = index;
+        if (Equals(src, source) && Equals(gw, gateway)) return;
+        lock (gate) { net.Clear(); router.Clear(); webFails = 0; }
+        source = src; gateway = gw;
+    }
+
+    public void Add(bool toRouter, int ms)
+    {
+        lock (gate)
+        {
+            var list = toRouter ? router : net;
+            list.Add(ms);
+            if (list.Count > History) list.RemoveAt(0);
+        }
+    }
+
+    public void WebResult(bool ok) { lock (gate) webFails = ok ? 0 : webFails + 1; }
+    public int WebFails { get { lock (gate) return webFails; } }
+    public int[] Net { get { lock (gate) return net.ToArray(); } }
+    public int[] Router { get { lock (gate) return router.ToArray(); } }
+    public State State { get { return source == null ? State.Off : Health.Judge(Net, WebFails); } }
+}
+
+static class Health
+{
+    const int Window = 30, DeadAfter = 5;
+
+    public static int[] Recent(int[] s) { return s.Skip(Math.Max(0, s.Length - Window)).ToArray(); }
+
+    public static int LossPercent(int[] s)
+    {
+        var r = Recent(s);
+        return r.Length == 0 ? 0 : (int)Math.Round(100.0 * r.Count(x => x == Link.Lost) / r.Length);
+    }
+
+    // Percentile of the answered pings; -1 when nothing answered.
+    public static int Percentile(int[] s, double p)
+    {
+        var ok = Recent(s).Where(x => x != Link.Lost).OrderBy(x => x).ToArray();
+        return ok.Length == 0 ? -1 : ok[(int)Math.Min(ok.Length - 1, ok.Length * p)];
+    }
+
+    static bool Dead(int[] s) { return s.Length >= DeadAfter && s.Skip(s.Length - DeadAfter).All(x => x == Link.Lost); }
+    static bool Shaky(int[] s) { return Recent(s).Count(x => x == Link.Lost) >= 2 || Percentile(s, 0.9) > 100; }
+
+    public static State Judge(int[] net, int webFails)
+    {
+        if (Dead(net)) return State.Down;
+        if (webFails >= 2) return State.NoData;
+        if (net.Length < 10) return State.Checking;
+        return Shaky(net) ? State.Unstable : State.Good;
+    }
+
+    // Trouble already on the way to the router means the radio link; otherwise it is the line behind it.
+    public static bool RouterAtFault(int[] router) { return Dead(router) || Shaky(router); }
+
+    public static string Advice(string main, State m, bool routerAtFault, State g4, bool usingMain, bool using4G)
+    {
+        bool bad = m == State.Off || m == State.Down || m == State.NoData || m == State.Unstable;
+        string why = m == State.Off ? "not connected"
+            : m == State.NoData ? "connected, but no data"
+            : m == State.Down ? (routerAtFault ? "Wi-Fi link lost" : "internet is down")
+            : routerAtFault ? "Wi-Fi link is unstable" : "internet line is shaky";
+        if (usingMain && bad) return g4 == State.Good ? "Switch to 4G: " + why : main + ": " + why + ", 4G not ready";
+        if (using4G && m == State.Good) return main + " is fine again";
+        if (using4G && g4 != State.Good && g4 != State.Checking) return "4G has problems, " + main + ": " + why;
+        if (usingMain) return m == State.Checking ? "Checking..." : main + " is fine";
+        return using4G ? "Using 4G" : "Using another connection (VPN?)";
+    }
+}
+
+static class Net
+{
+    const string CudyGateway = "192.168.10.1", SpeedHost = "speed.cloudflare.com";
+    static readonly IPAddress Target = IPAddress.Parse("1.1.1.1");
+
+    [DllImport("iphlpapi.dll")] static extern IntPtr IcmpCreateFile();
+    [DllImport("iphlpapi.dll")] static extern uint IcmpSendEcho2Ex(IntPtr h, IntPtr ev, IntPtr apc, IntPtr ctx, uint src, uint dst, byte[] data, ushort size, IntPtr opt, byte[] reply, uint replySize, uint timeout);
+    [DllImport("iphlpapi.dll")] static extern int GetBestInterface(uint dst, out int index);
+
+    static uint Raw(IPAddress a) { return BitConverter.ToUInt32(a.GetAddressBytes(), 0); }
+
+    // Which adapter Windows uses for new connections right now.
+    public static int ActiveIndex()
+    {
+        int i;
+        return GetBestInterface(Raw(Target), out i) == 0 ? i : -1;
+    }
+
+    // .NET's Ping cannot choose the adapter, hence the raw call with a source address.
+    public static void PingLoop(Link link, bool toRouter)
+    {
+        IntPtr h = IcmpCreateFile();
+        var data = new byte[32];
+        var reply = new byte[256];
+        while (true)
+        {
+            var clock = Stopwatch.StartNew();
+            var src = link.Source;
+            var dst = toRouter ? link.Gateway : Target;
+            if (src != null && dst != null && !link.Testing)
+            {
+                uint n = IcmpSendEcho2Ex(h, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, Raw(src), Raw(dst), data, (ushort)data.Length, IntPtr.Zero, reply, (uint)reply.Length, 1000);
+                bool ok = n > 0 && BitConverter.ToUInt32(reply, 4) == 0; // ICMP_ECHO_REPLY: address, status, round trip
+                // A speed test that began meanwhile, or a new address, makes this sample meaningless.
+                if (!link.Testing && Equals(src, link.Source)) link.Add(toRouter, ok ? BitConverter.ToInt32(reply, 8) : Link.Lost);
+            }
+            Thread.Sleep((int)Math.Max(50, 1000 - clock.ElapsedMilliseconds));
+        }
+    }
+
+    public static void FindAdapters(Link main, Link lte)
+    {
+        var names = new Dictionary<int, string>();
+        for (int round = 0; ; round++)
+        {
+            try
+            {
+                if (round % 5 == 0) names = ProfileNames();
+                NetworkInterface mainNic = null, lteNic = null;
+                foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
+                {
+                    if (nic.OperationalStatus != OperationalStatus.Up || Gateway(nic) == null) continue;
+                    if (Gateway(nic).ToString() == CudyGateway) lteNic = nic;
+                    else if (nic.NetworkInterfaceType == NetworkInterfaceType.Wireless80211) mainNic = nic;
+                }
+                Apply(main, mainNic, names);
+                Apply(lte, lteNic, names);
+            }
+            catch (Exception e) { Debug.WriteLine(e); } // adapters can vanish while being read; the next round retries
+            Thread.Sleep(3000);
+        }
+    }
+
+    static IPAddress Gateway(NetworkInterface nic)
+    {
+        return nic.GetIPProperties().GatewayAddresses.Select(g => g.Address).FirstOrDefault(a => a.AddressFamily == AddressFamily.InterNetwork);
+    }
+
+    static void Apply(Link link, NetworkInterface nic, Dictionary<int, string> names)
+    {
+        if (nic == null) { link.SetAddress(null, null, 0); return; }
+        var p = nic.GetIPProperties();
+        var ip = p.UnicastAddresses.Select(u => u.Address).FirstOrDefault(a => a.AddressFamily == AddressFamily.InterNetwork);
+        int index = p.GetIPv4Properties().Index;
+        link.SetAddress(ip, Gateway(nic), index);
+        string name;
+        if (names.TryGetValue(index, out name)) link.Name = name;
+    }
+
+    // The SSID itself needs location permission; the network profile has the same name without it.
+    static Dictionary<int, string> ProfileNames()
+    {
+        var names = new Dictionary<int, string>();
+        using (var q = new ManagementObjectSearcher(@"root\StandardCimv2", "SELECT Name, InterfaceIndex FROM MSFT_NetConnectionProfile"))
+            foreach (ManagementObject o in q.Get()) names[Convert.ToInt32(o["InterfaceIndex"])] = (string)o["Name"];
+        return names;
+    }
+
+    // Ping can work while web traffic does not, so fetch a real (about 1 KB) answer too.
+    public static void WebLoop(Link link)
+    {
+        while (true)
+        {
+            var src = link.Source;
+            // Windows can swallow web data on a connection it is not using, which would look like a fault of the link.
+            if (src != null && !link.InUse) link.WebResult(true);
+            if (src == null || !link.InUse || link.Testing) { Thread.Sleep(1000); continue; }
+            bool ok = false;
+            try
+            {
+                using (var tcp = Connect(src, Target, 80))
+                {
+                    var s = tcp.GetStream();
+                    Send(s, "/", "1.1.1.1");
+                    ok = s.Read(new byte[64], 0, 64) > 0;
+                }
+            }
+            catch (Exception e) { Debug.WriteLine(e); }
+            if (Equals(src, link.Source) && link.InUse && !link.Testing) link.WebResult(ok);
+            Thread.Sleep((ok ? link.WebCheckSeconds : 5) * 1000);
+        }
+    }
+
+    public static void SpeedLoop(Link link)
+    {
+        DateTime next = DateTime.Now.AddSeconds(20);
+        while (true)
+        {
+            Thread.Sleep(500);
+            bool auto = link.AutoSpeed && DateTime.Now >= next && !Native.FullscreenAppRunning();
+            if (link.Source == null || !(link.SpeedRequested || auto)) continue;
+            link.Testing = true;
+            link.Speed = "testing...";
+            try { link.Speed = Download(link.Source, link.SpeedBytes).ToString("0.#", CultureInfo.InvariantCulture) + " Mbps at " + DateTime.Now.ToString("HH:mm"); }
+            catch (Exception e) { Debug.WriteLine(e); link.Speed = "speed test failed"; }
+            link.SpeedRequested = false;
+            link.Testing = false;
+            next = DateTime.Now.AddMinutes(15);
+        }
+    }
+
+    static double Download(IPAddress src, int bytes)
+    {
+        var addr = Dns.GetHostAddresses(SpeedHost).First(a => a.AddressFamily == AddressFamily.InterNetwork);
+        using (var tcp = Connect(src, addr, 443))
+        using (var ssl = new SslStream(tcp.GetStream()))
+        {
+            ssl.AuthenticateAsClient(SpeedHost, null, SslProtocols.Tls12, true);
+            Send(ssl, "/__down?bytes=" + bytes, SpeedHost);
+            var buf = new byte[65536];
+            int n = ssl.Read(buf, 0, buf.Length);
+            if (!Encoding.ASCII.GetString(buf, 0, n).StartsWith("HTTP/1.1 200")) throw new IOException("Unexpected answer");
+            var clock = Stopwatch.StartNew();
+            long total = 0;
+            while (clock.Elapsed.TotalSeconds < 10 && (n = ssl.Read(buf, 0, buf.Length)) > 0) total += n;
+            if (total < 100000) throw new IOException("Too little data");
+            return total * 8 / 1e6 / clock.Elapsed.TotalSeconds;
+        }
+    }
+
+    static TcpClient Connect(IPAddress src, IPAddress dst, int port)
+    {
+        var tcp = new TcpClient(new IPEndPoint(src, 0)) { ReceiveTimeout = 5000, SendTimeout = 5000 };
+        try
+        {
+            if (!tcp.ConnectAsync(dst, port).Wait(5000)) throw new TimeoutException();
+            return tcp;
+        }
+        catch { tcp.Close(); throw; }
+    }
+
+    static void Send(Stream s, string path, string host)
+    {
+        var b = Encoding.ASCII.GetBytes("GET " + path + " HTTP/1.1\r\nHost: " + host + "\r\nUser-Agent: net-hud\r\nConnection: close\r\n\r\n");
+        s.Write(b, 0, b.Length);
+    }
+}
+
+static class Native
+{
+    [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr h, int i);
+    [DllImport("user32.dll")] static extern int SetWindowLong(IntPtr h, int i, int v);
+    [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int w, int hgt, uint flags);
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder s, int max);
+    [DllImport("shell32.dll")] static extern int SHQueryUserNotificationState(out int state);
+
+    public static void NeverTakeFocus(IntPtr h) { SetWindowLong(h, -20, GetWindowLong(h, -20) | 0x08000000 | 0x80); } // NOACTIVATE | TOOLWINDOW
+
+    public static bool FullscreenAppRunning()
+    {
+        int s;
+        return SHQueryUserNotificationState(out s) == 0 && s >= 2 && s <= 4; // busy, Direct3D full screen, presentation
+    }
+
+    public static void Place(IntPtr h, bool desktopOnly)
+    {
+        const uint keep = 0x1 | 0x2 | 0x10; // NOSIZE | NOMOVE | NOACTIVATE
+        var fg = GetForegroundWindow();
+        var cls = new StringBuilder(64);
+        GetClassName(fg, cls, 64);
+        string c = cls.ToString();
+        if (!desktopOnly || c == "Progman" || c == "WorkerW") { SetWindowPos(h, new IntPtr(-1), 0, 0, 0, 0, keep); return; }
+        if (fg == h || c == "Shell_TrayWnd") return;
+        SetWindowPos(h, new IntPtr(-2), 0, 0, 0, 0, keep); // leave the topmost band first, then go behind every window
+        SetWindowPos(h, new IntPtr(1), 0, 0, 0, 0, keep);
+    }
+}
+
+// Ping history: one bar per second, a full red bar is a lost packet.
+class Bars : FrameworkElement
+{
+    const double MaxMs = 300;
+    int[] samples = new int[0];
+
+    public void Show(int[] s) { samples = s; InvalidateVisual(); }
+
+    protected override void OnRender(DrawingContext dc)
+    {
+        double step = ActualWidth / Link.History, x = ActualWidth - samples.Length * step;
+        foreach (int ms in samples)
+        {
+            double h = ms == Link.Lost ? ActualHeight : Math.Max(2, Math.Min(1, ms / MaxMs) * ActualHeight);
+            var brush = ms == Link.Lost ? Theme.Red : ms > 100 ? Theme.Amber : Theme.Green;
+            dc.DrawRectangle(brush, null, new Rect(x, ActualHeight - h, Math.Max(1, step - 1), h));
+            x += step;
+        }
+    }
+}
+
+static class Theme
+{
+    public static readonly Brush Green = Make(255, 110, 214, 140), Amber = Make(255, 245, 190, 80), Red = Make(255, 255, 105, 105),
+        Grey = Make(255, 165, 170, 182), Text = Make(255, 240, 242, 246), Back = Make(250, 18, 20, 27), Edge = Make(60, 255, 255, 255), Used = Make(26, 255, 255, 255);
+
+    static Brush Make(byte a, byte r, byte g, byte b)
+    {
+        var x = new SolidColorBrush(Color.FromArgb(a, r, g, b));
+        x.Freeze();
+        return x;
+    }
+
+    public static Brush For(State s)
+    {
+        return s == State.Good ? Green : s == State.Unstable ? Amber : s == State.Off || s == State.Checking ? Grey : Red;
+    }
+
+    public static string Word(State s)
+    {
+        return s == State.Off ? "Not connected" : s == State.NoData ? "No data" : s.ToString();
+    }
+
+    public static TextBlock Label(double size, Brush brush, bool bold)
+    {
+        return new TextBlock { FontSize = size, Foreground = brush, FontWeight = bold ? FontWeights.SemiBold : FontWeights.Normal, TextTrimming = TextTrimming.CharacterEllipsis };
+    }
+}
+
+class Row : Border
+{
+    readonly Link link;
+    readonly TextBlock name = Theme.Label(13, Theme.Text, true), used = Theme.Label(10, Theme.Text, true),
+        status = Theme.Label(12, Theme.Grey, true), numbers = Theme.Label(12, Theme.Text, false), speed = Theme.Label(11, Theme.Grey, false);
+    readonly Bars bars = new Bars { Height = 22, Margin = new Thickness(0, 5, 0, 0) };
+
+    public Row(Link link)
+    {
+        this.link = link;
+        CornerRadius = new CornerRadius(8);
+        Padding = new Thickness(9, 6, 9, 7);
+        Margin = new Thickness(0, 6, 0, 0);
+        var stack = new StackPanel();
+        stack.Children.Add(Line(name, used));
+        stack.Children.Add(Line(status, numbers));
+        stack.Children.Add(bars);
+        speed.Margin = new Thickness(0, 4, 0, 0);
+        stack.Children.Add(speed);
+        Child = stack;
+    }
+
+    static DockPanel Line(TextBlock left, TextBlock right)
+    {
+        var d = new DockPanel();
+        DockPanel.SetDock(right, Dock.Right);
+        right.VerticalAlignment = VerticalAlignment.Center;
+        d.Children.Add(right);
+        d.Children.Add(left);
+        return d;
+    }
+
+    public void Refresh(bool active)
+    {
+        var s = link.State;
+        var net = link.Net;
+        int typical = Health.Percentile(net, 0.5);
+        name.Text = link.Name;
+        used.Text = active ? "IN USE" : s == State.Off ? "" : "standby, ping only";
+        Background = active ? Theme.Used : Brushes.Transparent;
+        status.Text = Theme.Word(s);
+        status.Foreground = Theme.For(s);
+        numbers.Text = net.Length == 0 ? "" : (typical < 0 ? "no reply" : typical + " ms") + "   " + Health.LossPercent(net) + "% loss";
+        bars.Show(net);
+        speed.Text = link.Speed.Length > 0 ? link.Speed : link.AutoSpeed ? "speed: not tested yet" : "speed: right-click to test";
+    }
+}
+
+// The small symbol next to the clock: which link is in use, coloured by how it is doing.
+class Tray : IDisposable
+{
+    [DllImport("user32.dll")] static extern bool DestroyIcon(IntPtr icon);
+
+    readonly Forms.NotifyIcon icon = new Forms.NotifyIcon();
+    string shown;
+
+    public Tray(Action toggle, Action exit)
+    {
+        icon.MouseClick += (s, e) => { if (e.Button == Forms.MouseButtons.Left) toggle(); };
+        icon.ContextMenuStrip = new Forms.ContextMenuStrip();
+        icon.ContextMenuStrip.Items.Add("Show / hide", null, delegate { toggle(); });
+        icon.ContextMenuStrip.Items.Add("Exit", null, delegate { exit(); });
+    }
+
+    public void Update(string symbol, Color color, string tip)
+    {
+        icon.Text = tip.Length > 63 ? tip.Substring(0, 63) : tip; // Windows' limit
+        string key = symbol + color;
+        if (key == shown) return;
+        shown = key;
+        var old = icon.Icon;
+        using (var bmp = Draw(symbol, D.Color.FromArgb(color.R, color.G, color.B))) icon.Icon = D.Icon.FromHandle(bmp.GetHicon());
+        icon.Visible = true;
+        if (old != null) DestroyIcon(old.Handle);
+    }
+
+    public static D.Bitmap Draw(string symbol, D.Color color)
+    {
+        var bmp = new D.Bitmap(32, 32);
+        using (var g = D.Graphics.FromImage(bmp))
+        using (var back = new D.SolidBrush(D.Color.FromArgb(18, 20, 27))) // own background: readable on light and dark taskbars
+        using (var brush = new D.SolidBrush(color))
+        using (var pen = new D.Pen(color, 3.6f) { StartCap = D.Drawing2D.LineCap.Round, EndCap = D.Drawing2D.LineCap.Round })
+        {
+            g.SmoothingMode = D.Drawing2D.SmoothingMode.AntiAlias;
+            g.FillEllipse(back, 0, 0, 31, 31);
+            if (symbol == "wifi")
+            {
+                g.DrawArc(pen, 4, 7, 24, 24, 225, 90);
+                g.DrawArc(pen, 9.5f, 12.5f, 13, 13, 225, 90);
+                g.FillEllipse(brush, 13.2f, 19.5f, 5.6f, 5.6f);
+            }
+            else
+            {
+                g.TextRenderingHint = D.Text.TextRenderingHint.AntiAlias;
+                using (var font = new D.Font("Segoe UI", 17, D.FontStyle.Bold, D.GraphicsUnit.Pixel))
+                using (var mid = new D.StringFormat(D.StringFormat.GenericTypographic) { Alignment = D.StringAlignment.Center, LineAlignment = D.StringAlignment.Center })
+                    g.DrawString(symbol, font, brush, new D.RectangleF(0, 0, 32, 32), mid);
+            }
+        }
+        return bmp;
+    }
+
+    public void Dispose() { icon.Visible = false; icon.Dispose(); }
+}
+
+class Hud : Window
+{
+    static readonly string ConfigPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "NetHud.cfg");
+
+    readonly Link main = new Link("Main Wi-Fi", 8000000, 20, true);
+    readonly Link lte = new Link("4G (Cudy)", 3000000, 60, false); // small and only on request: mobile data costs
+    readonly TextBlock advice = Theme.Label(13, Theme.Text, true);
+    readonly Border card;
+    readonly Row mainRow, lteRow;
+    readonly Tray tray;
+    bool desktopOnly, exiting;
+    IntPtr handle;
+
+    public Hud()
+    {
+        Title = "Net HUD";
+        WindowStyle = WindowStyle.None;
+        AllowsTransparency = true;
+        Background = Brushes.Transparent;
+        ShowInTaskbar = false;
+        ShowActivated = false;
+        ResizeMode = ResizeMode.NoResize;
+        SizeToContent = SizeToContent.Height;
+        Width = 270;
+        FontFamily = new FontFamily("Segoe UI");
+
+        advice.TextWrapping = TextWrapping.Wrap;
+        var close = Theme.Label(13, Theme.Grey, true);
+        close.Text = "\u2715";
+        close.ToolTip = "Hide to the tray";
+        close.Cursor = Cursors.Hand;
+        close.Padding = new Thickness(8, 0, 2, 0);
+        close.Background = Brushes.Transparent; // makes the whole area clickable, not just the glyph
+        close.MouseLeftButtonDown += (s, e) => { e.Handled = true; }; // no window drag from here
+        close.MouseLeftButtonUp += delegate { Hide(); };
+        DockPanel.SetDock(close, Dock.Right);
+        var top = new DockPanel { Margin = new Thickness(9, 0, 7, 0) };
+        top.Children.Add(close);
+        top.Children.Add(advice);
+        var stack = new StackPanel();
+        stack.Children.Add(top);
+        stack.Children.Add(mainRow = new Row(main));
+        stack.Children.Add(lteRow = new Row(lte));
+        Content = card = new Border { CornerRadius = new CornerRadius(12), Background = Theme.Back, BorderThickness = new Thickness(1.5), Padding = new Thickness(7, 9, 7, 7), Child = stack };
+
+        LoadConfig();
+        BuildMenu();
+        tray = new Tray(() => { if (IsVisible) Hide(); else Show(); }, Exit);
+        Closing += (s, e) => { if (!exiting) { e.Cancel = true; Hide(); } };
+        Closed += delegate { tray.Dispose(); };
+        MouseLeftButtonDown += delegate { DragMove(); SaveConfig(); };
+        SourceInitialized += delegate { handle = new WindowInteropHelper(this).Handle; Native.NeverTakeFocus(handle); };
+
+        Start(() => Net.FindAdapters(main, lte));
+        foreach (var l in new[] { main, lte })
+        {
+            var link = l;
+            Start(() => Net.PingLoop(link, false));
+            Start(() => Net.PingLoop(link, true));
+            Start(() => Net.WebLoop(link));
+            Start(() => Net.SpeedLoop(link));
+        }
+
+        Every(1000, Refresh);
+        Every(400, () => { if (IsVisible && !ContextMenu.IsOpen) Native.Place(handle, desktopOnly); });
+        Refresh();
+    }
+
+    static void Start(ThreadStart work) { new Thread(work) { IsBackground = true }.Start(); }
+
+    static void Every(int ms, Action work)
+    {
+        var t = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(ms) };
+        t.Tick += delegate { work(); };
+        t.Start();
+    }
+
+    void Refresh()
+    {
+        int active = Net.ActiveIndex();
+        bool usingMain = main.Source != null && active == main.Index, using4G = lte.Source != null && active == lte.Index;
+        main.InUse = usingMain;
+        lte.InUse = using4G;
+        mainRow.Refresh(usingMain);
+        lteRow.Refresh(using4G);
+        advice.Text = Health.Advice(main.Name, main.State, Health.RouterAtFault(main.Router), lte.State, usingMain, using4G);
+        var used = usingMain ? main.State : using4G ? lte.State : State.Checking;
+        bool trouble = used == State.Down || used == State.NoData || used == State.Unstable;
+        advice.Foreground = trouble ? Theme.For(used) : Theme.Text;
+        card.BorderBrush = trouble ? Theme.For(used) : Theme.Edge;
+        tray.Update(usingMain ? "wifi" : using4G ? "4G" : "?", ((SolidColorBrush)Theme.For(used)).Color, advice.Text);
+    }
+
+    void Exit() { exiting = true; Close(); }
+
+    void BuildMenu()
+    {
+        var menu = new ContextMenu();
+        var always = new MenuItem { Header = "Always on top" };
+        var desktop = new MenuItem { Header = "Only on desktop" };
+        Action mark = () => { always.IsChecked = !desktopOnly; desktop.IsChecked = desktopOnly; };
+        always.Click += delegate { desktopOnly = false; mark(); SaveConfig(); };
+        desktop.Click += delegate { desktopOnly = true; mark(); SaveConfig(); };
+        mark();
+        menu.Items.Add(always);
+        menu.Items.Add(desktop);
+        menu.Items.Add(new Separator());
+        menu.Items.Add(SpeedItem("Test main Wi-Fi speed (8 MB)", main));
+        menu.Items.Add(SpeedItem("Test 4G speed (3 MB)", lte));
+        menu.Items.Add(new Separator());
+        var hide = new MenuItem { Header = "Hide to the tray" };
+        hide.Click += delegate { Hide(); };
+        menu.Items.Add(hide);
+        var exit = new MenuItem { Header = "Exit" };
+        exit.Click += delegate { Exit(); };
+        menu.Items.Add(exit);
+        menu.Opened += delegate { Native.SetForegroundWindow(handle); }; // otherwise a click elsewhere does not close it
+        ContextMenu = menu;
+    }
+
+    static MenuItem SpeedItem(string text, Link link)
+    {
+        var item = new MenuItem { Header = text };
+        item.Click += delegate { link.SpeedRequested = true; };
+        return item;
+    }
+
+    void LoadConfig()
+    {
+        WindowStartupLocation = WindowStartupLocation.Manual;
+        Left = SystemParameters.WorkArea.Right - Width - 16;
+        Top = SystemParameters.WorkArea.Top + 16;
+        if (!File.Exists(ConfigPath)) return;
+        var p = File.ReadAllText(ConfigPath).Split(';');
+        double x, y;
+        if (p.Length != 3 || !double.TryParse(p[0], NumberStyles.Float, CultureInfo.InvariantCulture, out x) || !double.TryParse(p[1], NumberStyles.Float, CultureInfo.InvariantCulture, out y)) return;
+        desktopOnly = p[2].Trim() == "desktop";
+        // A monitor may be gone since last time: only accept a spot that is still on screen.
+        var screen = new Rect(SystemParameters.VirtualScreenLeft, SystemParameters.VirtualScreenTop, SystemParameters.VirtualScreenWidth, SystemParameters.VirtualScreenHeight);
+        if (screen.Contains(new Point(x + Width / 2, y + 20))) { Left = x; Top = y; }
+    }
+
+    void SaveConfig()
+    {
+        try { File.WriteAllText(ConfigPath, string.Format(CultureInfo.InvariantCulture, "{0};{1};{2}", Left, Top, desktopOnly ? "desktop" : "always")); }
+        catch (Exception e) { MessageBox.Show("Could not save the position: " + e.Message, "Net HUD"); }
+    }
+}
+
+static class Program
+{
+    [STAThread]
+    static int Main(string[] args)
+    {
+        if (args.Contains("--selftest")) return SelfTest();
+        bool first;
+        using (var show = new EventWaitHandle(false, EventResetMode.AutoReset, "NetHud-show", out first))
+        {
+            if (!first) { show.Set(); return 0; } // already running, maybe hidden in the tray: bring it back
+            var hud = new Hud();
+            ThreadPool.RegisterWaitForSingleObject(show, delegate { hud.Dispatcher.BeginInvoke((Action)hud.Show); }, null, -1, false);
+            new Application().Run(hud);
+        }
+        return 0;
+    }
+
+    // Exit code 0 = passed, otherwise the number of the check that failed.
+    static int SelfTest()
+    {
+        Func<int, int, int[]> rep = (v, n) => Enumerable.Repeat(v, n).ToArray();
+        int L = Link.Lost;
+        var spiky = rep(12, 24).Concat(rep(250, 6)).ToArray();
+        var checks = new[]
+        {
+            Health.Judge(rep(12, 30), 0) == State.Good,
+            Health.Judge(rep(12, 5), 0) == State.Checking,
+            Health.Judge(rep(12, 30).Concat(rep(L, 5)).ToArray(), 0) == State.Down,
+            Health.Judge(rep(40, 30), 2) == State.NoData,
+            Health.Judge(rep(40, 30), 1) == State.Good,
+            Health.Judge(spiky, 0) == State.Unstable,
+            Health.Judge(new[] { L }.Concat(rep(12, 29)).ToArray(), 0) == State.Good,
+            Health.Judge(new[] { L, L }.Concat(rep(12, 28)).ToArray(), 0) == State.Unstable,
+            Health.Judge(new[] { L, L }.Concat(rep(12, 30)).ToArray(), 0) == State.Good,
+            Health.LossPercent(rep(L, 3).Concat(rep(12, 27)).ToArray()) == 10,
+            Health.Percentile(rep(L, 30), 0.5) == -1,
+            Health.Advice("Main", State.Down, true, State.Good, true, false) == "Switch to 4G: Wi-Fi link lost",
+            Health.Advice("Main", State.Unstable, false, State.Good, true, false) == "Switch to 4G: internet line is shaky",
+            Health.Advice("Main", State.Down, false, State.NoData, true, false) == "Main: internet is down, 4G not ready",
+            Health.Advice("Main", State.Good, false, State.Good, true, false) == "Main is fine",
+            Health.Advice("Main", State.Good, false, State.Good, false, true) == "Main is fine again",
+        };
+        return Array.IndexOf(checks, false) + 1;
+    }
+}

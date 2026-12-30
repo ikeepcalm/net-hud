@@ -19,7 +19,7 @@ Run `build.cmd`, then `NetHud.exe`. The build uses the C# compiler that ships wi
 
 - Drag it anywhere. The position is remembered.
 - Right-click for **Always on top** or **Only on desktop**, speed tests, and exit.
-- The ✕ hides it to the tray. The tray symbol shows the connection in use (Wi-Fi arcs or `4G`), coloured green, amber or red. Click it to bring the HUD back.
+- The ✕ hides it to the tray. The tray symbol shows the connection in use (Wi-Fi arcs or `4G`), coloured green, amber or red. Click it to bring the HUD back, or right-click it for the same menu as the HUD, including switching and speed tests. Results are shown as a notification while the HUD is hidden.
 
 Windows 11 puts new tray icons behind the `^` arrow. Drag the symbol onto the taskbar to keep it in sight.
 
@@ -51,7 +51,7 @@ The 4G router is recognised by its address, `192.168.10.1` (the default on Cudy 
 - Each connection: one ping per second to `1.1.1.1` and one to its own router.
 - Each connection: a 1 KB web request to `1.1.1.1`, every 20 seconds on Wi-Fi and every 60 on 4G.
 - Each connection: a ping to three game servers every 5 seconds, and a short connection to the Destiny 2 server every 30.
-- Main Wi-Fi: an 8 MB speed test from Cloudflare every 15 minutes, skipped while a fullscreen app is running.
+- Main Wi-Fi: an 8 MB speed test from Cloudflare every 15 minutes. It waits while the HUD is in the tray, a fullscreen app is running, or an app is using the microphone.
 - 4G: a 3 MB speed test, only when you ask for it.
 
 ## Limits

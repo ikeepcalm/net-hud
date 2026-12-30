@@ -20,6 +20,7 @@ using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Threading;
+using Microsoft.Win32;
 using D = System.Drawing;
 using Forms = System.Windows.Forms;
 
@@ -143,6 +144,9 @@ static class Health
 
     static bool Usable(State s) { return s == State.Good || s == State.Unstable; }
 
+    // A few seconds of pings are too little to recommend a link for a whole match.
+    public static State Settled(State s, int[] net) { return Usable(s) && net.Length < 60 ? State.Checking : s; }
+
     // Which link to start a match on. Steady beats fast. risk = share of choppy minutes at this hour so far, null = unknown.
     public static string ForGames(string main, State m, int mainHiccups, double? risk, State g4, int g4Hiccups, out bool use4G)
     {
@@ -224,7 +228,7 @@ class Habits
         if (choppy) s[1]++;
         if (path == null) return;
         try { File.WriteAllLines(path, slots.Select(x => x.Key + "\t" + x.Value[0] + "\t" + x.Value[1])); }
-        catch (IOException e) { Debug.WriteLine(e); } // saved again in a minute
+        catch (Exception e) { Debug.WriteLine(e); } // saved again in a minute
     }
 
     // Looks at this hour and the one a match started now would end in.
@@ -245,6 +249,7 @@ static class Net
 {
     const string CudyGateway = "192.168.10.1", SpeedHost = "speed.cloudflare.com";
     static readonly IPAddress Target = IPAddress.Parse("1.1.1.1");
+    public static volatile bool HudVisible;
 
     [DllImport("iphlpapi.dll")] static extern IntPtr IcmpCreateFile();
     [DllImport("iphlpapi.dll")] static extern uint IcmpSendEcho2Ex(IntPtr h, IntPtr ev, IntPtr apc, IntPtr ctx, uint src, uint dst, byte[] data, ushort size, IntPtr opt, byte[] reply, uint replySize, uint timeout);
@@ -391,7 +396,12 @@ static class Net
         while (true)
         {
             Thread.Sleep(500);
-            bool auto = link.AutoSpeed && DateTime.Now >= next && !Native.FullscreenAppRunning();
+            bool auto = link.AutoSpeed && DateTime.Now >= next;
+            if (auto && (!HudVisible || Native.FullscreenAppRunning() || Native.MicrophoneInUse()))
+            {
+                auto = false; // nobody is looking, or a game or call would stutter: ask again shortly
+                next = DateTime.Now.AddSeconds(30);
+            }
             if (link.Source == null || !(link.SpeedRequested || auto)) continue;
             link.Testing = true;
             link.Speed = "testing...";
@@ -459,6 +469,23 @@ static class Native
     {
         int s;
         return SHQueryUserNotificationState(out s) == 0 && s >= 2 && s <= 4; // busy, Direct3D full screen, presentation
+    }
+
+    // Windows notes for every app when it last started and stopped using the microphone; no stop time means now.
+    public static bool MicrophoneInUse()
+    {
+        using (var root = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone"))
+            return root != null && AnyInUse(root);
+    }
+
+    static bool AnyInUse(RegistryKey key)
+    {
+        object start = key.GetValue("LastUsedTimeStart"), stop = key.GetValue("LastUsedTimeStop");
+        if (start is long && (long)start > 0 && stop is long && (long)stop == 0) return true;
+        foreach (var name in key.GetSubKeyNames())
+            using (var sub = key.OpenSubKey(name))
+                if (sub != null && AnyInUse(sub)) return true;
+        return false;
     }
 
     public static void Place(IntPtr h, bool desktopOnly)
@@ -686,6 +713,14 @@ class Row : Border
     }
 }
 
+// An entry of the right-click menus. A null entry is a separator.
+class Command
+{
+    public string Text;
+    public Action Run;
+    public bool Enabled = true, Checked;
+}
+
 // The small symbol next to the clock: which link is in use, coloured by how it is doing.
 class Tray : IDisposable
 {
@@ -694,14 +729,24 @@ class Tray : IDisposable
     readonly Forms.NotifyIcon icon = new Forms.NotifyIcon();
     string shown;
 
-    public Tray(Action toggle, Action switchLink, Action exit)
+    public Tray(Action toggle, Func<List<Command>> commands)
     {
         icon.MouseClick += (s, e) => { if (e.Button == Forms.MouseButtons.Left) toggle(); };
-        icon.ContextMenuStrip = new Forms.ContextMenuStrip();
-        icon.ContextMenuStrip.Items.Add("Show / hide", null, delegate { toggle(); });
-        icon.ContextMenuStrip.Items.Add("Switch connection", null, delegate { switchLink(); });
-        icon.ContextMenuStrip.Items.Add("Exit", null, delegate { exit(); });
+        var menu = icon.ContextMenuStrip = new Forms.ContextMenuStrip();
+        menu.Items.Add("-"); // Windows skips Opening for an empty menu
+        menu.Opening += delegate
+        {
+            menu.Items.Clear();
+            foreach (var c in commands())
+            {
+                if (c == null) { menu.Items.Add(new Forms.ToolStripSeparator()); continue; }
+                var run = c.Run;
+                menu.Items.Add(new Forms.ToolStripMenuItem(c.Text, null, delegate { run(); }) { Enabled = c.Enabled, Checked = c.Checked });
+            }
+        };
     }
+
+    public void Say(string text) { icon.ShowBalloonTip(4000, "Net HUD", text, Forms.ToolTipIcon.None); }
 
     public void Update(string symbol, Color color, string tip)
     {
@@ -758,6 +803,7 @@ class Hud : Window
     readonly Row mainRow, lteRow;
     readonly Tray tray;
     bool desktopOnly, exiting, hotkey;
+    readonly HashSet<Link> awaited = new HashSet<Link>(); // speed tests asked for by hand
     string notice;
     DateTime noticeUntil;
     IntPtr handle;
@@ -802,7 +848,7 @@ class Hud : Window
 
         LoadConfig();
         BuildMenu();
-        tray = new Tray(() => { if (IsVisible) Hide(); else Show(); }, SwitchLink, Exit);
+        tray = new Tray(Toggle, Commands);
         Closing += (s, e) => { if (!exiting) { e.Cancel = true; Hide(); } };
         Closed += delegate { tray.Dispose(); };
         MouseLeftButtonDown += delegate { DragMove(); SaveConfig(); };
@@ -859,6 +905,7 @@ class Hud : Window
     {
         notice = text;
         noticeUntil = DateTime.Now.AddSeconds(seconds);
+        if (!IsVisible) tray.Say(text);
         Refresh();
     }
 
@@ -877,6 +924,12 @@ class Hud : Window
 
     void Refresh()
     {
+        Net.HudVisible = IsVisible;
+        foreach (var link in awaited.Where(l => !l.SpeedRequested).ToList())
+        {
+            awaited.Remove(link);
+            if (!IsVisible) tray.Say(link.Name + ": " + link.Speed);
+        }
         int active = Net.ActiveIndex();
         bool usingMain = main.Source != null && active == main.Index, using4G = lte.Source != null && active == lte.Index;
         mainRow.Refresh(usingMain);
@@ -888,7 +941,7 @@ class Hud : Window
         var used = usingMain ? main.State : using4G ? lte.State : State.Checking;
         bool trouble = used == State.Down || used == State.NoData || used == State.Unstable;
         bool play4G;
-        string pick = Health.ForGames(main.Name, main.State, Health.Hiccups(main.Net), habits.Risk(main.Name, DateTime.Now), lte.State, Health.Hiccups(lte.Net), out play4G);
+        string pick = Health.ForGames(main.Name, Health.Settled(main.State, main.Net), Health.Hiccups(main.Net), habits.Risk(main.Name, DateTime.Now), Health.Settled(lte.State, lte.Net), Health.Hiccups(lte.Net), out play4G);
         forGames.Text = "For games: " + pick;
         if (usingMain && play4G && main.State == State.Good && DateTime.Now >= noticeUntil) advice.Text = main.Name + " is fine for browsing";
         pill.Background = usingMain && play4G && lte.State == State.Good ? Theme.Alarm : Theme.Used;
@@ -899,36 +952,55 @@ class Hud : Window
 
     void Exit() { exiting = true; Close(); }
 
-    void BuildMenu()
+    List<Command> Commands()
     {
-        var menu = new ContextMenu();
-        var always = new MenuItem { Header = "Always on top" };
-        var desktop = new MenuItem { Header = "Only on desktop" };
-        Action mark = () => { always.IsChecked = !desktopOnly; desktop.IsChecked = desktopOnly; };
-        always.Click += delegate { desktopOnly = false; mark(); SaveConfig(); };
-        desktop.Click += delegate { desktopOnly = true; mark(); SaveConfig(); };
-        mark();
-        menu.Items.Add(always);
-        menu.Items.Add(desktop);
-        menu.Items.Add(new Separator());
-        menu.Items.Add(SpeedItem("Test main Wi-Fi speed (8 MB)", main));
-        menu.Items.Add(SpeedItem("Test 4G speed (3 MB)", lte));
-        menu.Items.Add(new Separator());
-        var hide = new MenuItem { Header = "Hide to the tray" };
-        hide.Click += delegate { Hide(); };
-        menu.Items.Add(hide);
-        var exit = new MenuItem { Header = "Exit" };
-        exit.Click += delegate { Exit(); };
-        menu.Items.Add(exit);
-        menu.Opened += delegate { Native.SetForegroundWindow(handle); }; // otherwise a click elsewhere does not close it
-        ContextMenu = menu;
+        bool wifiOff = main.Source == null;
+        return new List<Command>
+        {
+            new Command { Text = IsVisible ? "Hide to the tray" : "Show", Run = Toggle },
+            new Command { Text = wifiOff ? "Back to " + main.Name : "Switch to 4G", Run = SwitchLink, Enabled = wifiOff || lte.Source != null },
+            null,
+            SpeedCommand("Test " + main.Name + " speed (8 MB)", main),
+            SpeedCommand("Test 4G speed (3 MB)", lte),
+            null,
+            new Command { Text = "Always on top", Run = () => SetMode(false), Checked = !desktopOnly },
+            new Command { Text = "Only on desktop", Run = () => SetMode(true), Checked = desktopOnly },
+            null,
+            new Command { Text = "Exit", Run = Exit },
+        };
     }
 
-    static MenuItem SpeedItem(string text, Link link)
+    Command SpeedCommand(string text, Link link)
     {
-        var item = new MenuItem { Header = text };
-        item.Click += delegate { link.SpeedRequested = true; };
-        return item;
+        return new Command { Text = text, Enabled = link.Source != null && !link.Testing, Run = () => { link.SpeedRequested = true; awaited.Add(link); } };
+    }
+
+    void SetMode(bool onlyOnDesktop)
+    {
+        desktopOnly = onlyOnDesktop;
+        SaveConfig();
+        Show();
+    }
+
+    void Toggle() { if (IsVisible) Hide(); else Show(); }
+
+    void BuildMenu()
+    {
+        var menu = ContextMenu = new ContextMenu();
+        ContextMenuOpening += delegate
+        {
+            // Without focus, a click elsewhere does not close the menu. Taking it later would raise the HUD above the menu.
+            Native.SetForegroundWindow(handle);
+            menu.Items.Clear();
+            foreach (var c in Commands())
+            {
+                if (c == null) { menu.Items.Add(new Separator()); continue; }
+                var run = c.Run;
+                var item = new MenuItem { Header = c.Text.Replace("_", "__"), IsEnabled = c.Enabled, IsChecked = c.Checked };
+                item.Click += delegate { run(); };
+                menu.Items.Add(item);
+            }
+        };
     }
 
     void LoadConfig()
@@ -993,6 +1065,9 @@ static class Program
             pick(State.Off, 0, null, State.Good, 0) == "4G >4G",
             pick(State.Down, 100, null, State.NoData, 0) == "neither connection works",
             pick(State.Checking, 0, null, State.Good, 0) == "measuring",
+            Health.Settled(State.Good, rep(12, 20)) == State.Checking,
+            Health.Settled(State.Good, rep(12, 60)) == State.Good,
+            Health.Settled(State.Down, rep(L, 20)) == State.Down,
             Health.Hiccups(spiky) == 20,
             Health.Hiccups(rep(75, 30)) == 0,
             habits.Risk("Main", friday) == 0.3,
